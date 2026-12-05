@@ -202,7 +202,7 @@ This list of limitations is made with reference to the GNU MathProg Language Ref
 It is intended that all of these will ultimately be supported, and most of them are "trivial" to add.
 
 ### Functions
-- The following functions: `abs`, `atan`, `ceil`, `cos`, `exp`, `floor`, `gmtime`, `length`, `log`, `prod`, `round`, `sin`, `sqrt`, `str2time`, `trunc`, `Irand224`, `Uniform`, `Normal`.
+- The following functions: `length`, `prod`, `str2time`, `substr`, `time2str`, `Irand224`, `Uniform`, `Normal`.
 
 ### Expressions
 - These arithmetic operators: `less`, `div`, `mod`
@@ -212,13 +212,11 @@ It is intended that all of these will ultimately be supported, and most of them 
 
 ### Sets
 - `within` and `dimen` are not enforced on computed sets that fail to evaluate at load (eg sets over tuple domains)
+- Set elements must be strings or non-negative integers (so eg `-2..2` or `0..1 by 0.5` are not supported)
 
 ### Parameters
 - Type specifiers, relational conditions and superset (`in`) expressions are only enforced on explicit data and constant defaults, not on computed params (`:=` expressions) or expression defaults
 - Plain-format data for multi-dimensional params without a slice (eg `param p := a x 1 b y 2;`) is not supported (it is caught as out-of-domain data)
-
-### Variables
-- Bounds specified as expressions (currently only constant accepted)
 
 ### Constraints
 - Multiple expressions (comma-separated)

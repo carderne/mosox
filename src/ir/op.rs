@@ -3,7 +3,7 @@
 
 use anyhow::{Result, bail};
 
-use crate::ir::{self, RelOp, VarType};
+use crate::ir::{self, Expr, RelOp, VarType};
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum Bounds {
@@ -11,46 +11,69 @@ pub enum Bounds {
     Range(f64, f64),
 }
 
-impl Bounds {
-    pub fn from_gmpl_bounds(var: ir::Var) -> Result<Self> {
-        match var.var_type {
-            VarType::Binary => Ok(Self::Range(0.0, 1.0)),
-            _ => {
-                if var.bounds.is_empty() {
-                    return Ok(Self::Range(f64::NEG_INFINITY, f64::INFINITY));
-                };
+/// Var bounds as declared, with expressions not yet evaluated
+#[derive(Clone, Debug)]
+pub enum DeclBounds {
+    Fixed(Expr),
+    Range(Option<Expr>, Option<Expr>),
+}
 
-                let mut lower: Option<f64> = None;
-                let mut upper: Option<f64> = None;
-                let mut fixed: Option<f64> = None;
-
-                for bound in var.bounds {
-                    match bound.op {
-                        ir::RelOp::Lt => bail!("less than not supported in var bounds"),
-                        ir::RelOp::Le => upper = Some(bound.value),
-                        ir::RelOp::Eq | ir::RelOp::EqEq => fixed = Some(bound.value),
-                        ir::RelOp::Ne | ir::RelOp::Ne2 => {
-                            bail!("not equal not supported in var bounds")
-                        }
-                        ir::RelOp::Ge => lower = Some(bound.value),
-                        ir::RelOp::Gt => bail!("greater than not supported in var bounds"),
-                    }
-                }
-
-                if let Some(fixed) = fixed {
-                    if lower.is_some() || upper.is_some() {
-                        bail!("cannot specify fixed and inequality var bounds");
-                    }
-                    Ok(Self::Fixed(fixed))
-                } else {
-                    let lower = lower.unwrap_or(f64::NEG_INFINITY);
-                    let upper = upper.unwrap_or(f64::INFINITY);
-                    Ok(Self::Range(lower, upper))
-                }
+impl DeclBounds {
+    pub fn from_gmpl_bounds(var: &ir::Var) -> Result<Self> {
+        if var.var_type == VarType::Binary {
+            return Ok(Self::Range(
+                Some(Expr::Number(0.0)),
+                Some(Expr::Number(1.0)),
+            ));
+        }
+        let mut lower = None;
+        let mut upper = None;
+        let mut fixed = None;
+        for bound in &var.bounds {
+            let value = Some(bound.value.clone());
+            match bound.op {
+                RelOp::Lt => bail!("less than not supported in var bounds"),
+                RelOp::Le => upper = value,
+                RelOp::Eq | RelOp::EqEq => fixed = value,
+                RelOp::Ne | RelOp::Ne2 => bail!("not equal not supported in var bounds"),
+                RelOp::Ge => lower = value,
+                RelOp::Gt => bail!("greater than not supported in var bounds"),
             }
+        }
+        match fixed {
+            Some(_) if lower.is_some() || upper.is_some() => {
+                bail!("cannot specify fixed and inequality var bounds")
+            }
+            Some(fixed) => Ok(Self::Fixed(fixed)),
+            None => Ok(Self::Range(lower, upper)),
         }
     }
 
+    /// Evaluate the bound expressions with `eval`
+    pub fn eval(&self, mut eval: impl FnMut(&Expr) -> Result<f64>) -> Result<Bounds> {
+        Ok(match self {
+            Self::Fixed(expr) => Bounds::Fixed(eval(expr)?),
+            Self::Range(lower, upper) => Bounds::Range(
+                lower.as_ref().map_or(Ok(f64::NEG_INFINITY), &mut eval)?,
+                upper.as_ref().map_or(Ok(f64::INFINITY), &mut eval)?,
+            ),
+        })
+    }
+
+    /// The bounds if they are all numeric literals (the usual case, eg `>= 0`)
+    pub fn as_const(&self) -> Option<Bounds> {
+        fn literal(expr: &Expr) -> Result<f64> {
+            match expr {
+                Expr::Number(n) => Ok(*n),
+                Expr::UnaryNeg(inner) => literal(inner).map(|n| -n),
+                _ => bail!("not a literal"),
+            }
+        }
+        self.eval(literal).ok()
+    }
+}
+
+impl Bounds {
     pub fn to_range(self) -> std::ops::RangeInclusive<f64> {
         match self {
             Self::Range(lower, upper) => lower..=upper,

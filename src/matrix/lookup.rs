@@ -6,8 +6,14 @@ use lasso::Spur;
 
 use crate::{
     data::{DataSource, set_dimen},
-    ir::{self, VarType, interner::intern_resolve, model::Model, op::Bounds},
+    ir::{
+        self, DomainPart, Index, VarType,
+        interner::intern_resolve,
+        model::Model,
+        op::{Bounds, DeclBounds},
+    },
     matrix::{
+        constraint::{get_index_map, recurse, resolve_terms_to_num},
         param::{Param, create_param},
         set::SetCont,
     },
@@ -15,7 +21,33 @@ use crate::{
 
 pub struct VarCont {
     pub var_type: VarType,
-    pub bounds: Bounds,
+    pub bounds: VarContBounds,
+}
+
+pub enum VarContBounds {
+    /// The same for every index, eg `>= 0`
+    Const(Bounds),
+    /// Evaluated per index, eg `>= Lower[r]`, with the var's domain for the dummy indices
+    Computed {
+        domain: Vec<DomainPart>,
+        decl: DeclBounds,
+    },
+}
+
+impl VarCont {
+    /// The bounds of the var at `index`
+    pub fn bounds(&self, index: &Index, lookups: &Lookups) -> Result<Bounds> {
+        match &self.bounds {
+            VarContBounds::Const(bounds) => Ok(*bounds),
+            VarContBounds::Computed { domain, decl } => {
+                let idx_val_map = get_index_map(domain, index)?;
+                decl.eval(|expr| {
+                    resolve_terms_to_num(&recurse(expr, lookups, &idx_val_map)?)?
+                        .context("var bound must be numeric")
+                })
+            }
+        }
+    }
 }
 
 pub struct Lookups {
@@ -64,9 +96,19 @@ impl Lookups {
             .collect::<Result<_>>()?;
         let var_map = (model.vars.iter())
             .map(|var| {
+                let name = intern_resolve(var.name);
+                let decl = DeclBounds::from_gmpl_bounds(var)
+                    .with_context(|| format!("in bounds for var '{name}'"))?;
+                let bounds = match decl.as_const() {
+                    Some(bounds) => VarContBounds::Const(bounds),
+                    None => VarContBounds::Computed {
+                        domain: var.domain.as_ref().map_or(vec![], |d| d.parts.clone()),
+                        decl,
+                    },
+                };
                 let cont = VarCont {
                     var_type: var.var_type,
-                    bounds: Bounds::from_gmpl_bounds(var.clone())?,
+                    bounds,
                 };
                 Ok((var.name, cont))
             })

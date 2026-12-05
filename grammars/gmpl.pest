@@ -36,7 +36,8 @@ model_entry = _{
 // Example: var Demand >= 0;
 VAR        = { "var" ~ name ~ alias? ~ domain? ~ (","? ~ var_attrib)* ~ ";" }
 var_attrib = { var_bounds | var_type }
-var_bounds = { rel_op ~ number }
+// Example: var Units{r in R} >= Lower[r], <= if Cap[r] > 0 then Cap[r] else Infinity;
+var_bounds = { rel_op ~ expr }
 var_type      =  { "integer" | "binary" }
 
 // Parameter
@@ -70,10 +71,11 @@ set_literal     =  { "{" ~ (set_literal_val ~ ("," ~ set_literal_val)*)? ~ "}" }
 set_literal_val = _{ set_literal_tuple | int | string_literal }
 set_literal_tuple = { "(" ~ (int | string_literal) ~ ("," ~ (int | string_literal))+ ~ ")" }
 set_ref         =  { id ~ subscript? }
-set_setof       =  { "setof" ~ domain ~ domain_var }
-set_arith       =  { set_arith_end ~ ".." ~ set_arith_end }
-set_arith_end   =  { int | (id ~ subscript?) | set_arith_fancy }
-set_arith_fancy =  { "(" ~ id ~ subscript? ~ (add | sub) ~ int ~ ")" }
+// Example: setof{(y,s) in YS, p in P[y,s]} (y, s, Order[y,s,p])
+set_setof       =  { "setof" ~ domain ~ (setof_tuple | expr) }
+setof_tuple     = _{ "(" ~ expr ~ ("," ~ expr)+ ~ ")" }
+// Arithmetic set: `t0 .. tf [by dt]`, eg `1..N-1` or `0..(card(S) - 1) by 2`
+set_arith       =  { expr ~ ".." ~ expr ~ ("by" ~ expr)? }
 
 set_tuples       = { set_tuple+ }
 set_tuple        = { "(" ~ set_val ~ ("," ~ set_val)+ ~ ")" }
@@ -234,12 +236,13 @@ sum_prefix      =  { "sum" ~ domain }
 // The older `min{d} min(var)` form is left to func_min/func_max below.
 min_prefix      =  { "min" ~ domain ~ !("min" ~ "(") }
 max_prefix      =  { "max" ~ domain ~ !("max" ~ "(") }
-infix           = _{ add | sub | mul | div | pow }
+// pow before mul so that `**` isn't read as two `*`
+infix           = _{ add | sub | pow | mul | div }
 add             =  { "+" }
 sub             =  { "-" }
 mul             =  { "*" }
 div             =  { "/" }
-pow             =  { "^" }
+pow             =  { "^" | "**" }
 primary         = _{ conditional | number | string_literal | func | var_subscripted | "(" ~ expr ~ ")" }
 conditional     =  { "if" ~ logic_expr ~ "then" ~ expr ~ ("else" ~ expr)? }
 
@@ -247,11 +250,17 @@ conditional     =  { "if" ~ logic_expr ~ "then" ~ expr ~ ("else" ~ expr)? }
 // min/max have special syntax: min{domain} min(var)
 // They should technically have the same priority as sum (prefix) but they're never used
 // like that so just leaving them as-is
-func             = _{ func_min | func_max | func_card }
+func             = _{ func_min | func_max | func_card | func_call }
 func_min         =  { "min" ~ domain ~ "min" ~ "(" ~ func_var ~ ")" }
 func_max         =  { "max" ~ domain ~ "max" ~ "(" ~ func_var ~ ")" }
 func_card        =  { "card" ~ "(" ~ set_expr ~ ")" }
 func_var         = @{ id }
+// Built-in numeric functions, eg exp(x), min(a, b), gmtime()
+// Arity is checked when building the IR
+func_call        =  { func_name ~ "(" ~ (expr ~ ("," ~ expr)*)? ~ ")" }
+func_name        = @{ ( "abs" | "atan" | "ceil" | "cos" | "exp" | "floor" | "gmtime"
+                      | "log10" | "log" | "max" | "min" | "round" | "sin" | "sqrt" | "trunc"
+                      ) ~ !( ASCII_ALPHANUMERIC | "_" ) }
 bool_and         =  { "and" | "&&" }
 bool_or          =  { "or" | "||" }
 rel_op           =  { "<=" | "<>" | "<" | "==" | "=" | ">=" | ">" | "!=" }
@@ -280,7 +289,8 @@ reserved = @{ ( "and" | "by" | "cross" | "diff" | "div" | "else" | "if"
 // float1 and float2 is to handle all of: 1.2, 1., .2
 // (Just doing DIGIT* "."? DIGIT* captures anything so doesn't work
 number     = @{ "-"? ~ (float1 | float2) ~ exponent? }
-float1     = @{ ASCII_DIGIT+ ~ ("." ~ ASCII_DIGIT*)? }
+// `!"."` so that `1..5` isn't read as `1.` then `.5`
+float1     = @{ ASCII_DIGIT+ ~ ("." ~ !"." ~ ASCII_DIGIT*)? }
 float2     = @{ "." ~ ASCII_DIGIT+ }
 exponent   = @{ ("e" | "E") ~ ("+" | "-")? ~ ASCII_DIGIT+ }
 

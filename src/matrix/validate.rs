@@ -376,7 +376,7 @@ fn flat_index_map(domain: Option<&Domain>, index: &Index) -> IdxValMap {
     map
 }
 
-fn fmt_index(index: &Index) -> String {
+pub(crate) fn fmt_index(index: &Index) -> String {
     if index.is_empty() {
         return String::new();
     }

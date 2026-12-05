@@ -1,7 +1,7 @@
 use crate::ir::interner::intern_resolve;
 use crate::ir::{
-    BoolOp, Domain, DomainPart, DomainPartVar, Expr, Index, MathOp, ParamVal, RelOp, SetVal,
-    SetValTerminal, Subscript,
+    BoolOp, Builtin, Domain, DomainPart, DomainPartVar, Expr, Index, MathOp, ParamVal, RelOp,
+    SetVal, SetValTerminal, Subscript,
 };
 use crate::ir::{IterOp, LogicExpr, MemberOp, SetAtom, SetExpr, SubsetOp};
 use crate::matrix::lookup::Lookups;
@@ -41,7 +41,7 @@ impl From<&ParamVal> for Term {
 pub type IdxValMap = SmallVec<[(Spur, SetVal); 8]>;
 
 // Helper to extend one IdxValMap with another
-fn idx_extend(map: &mut IdxValMap, other: &IdxValMap) {
+pub fn idx_extend(map: &mut IdxValMap, other: &IdxValMap) {
     for (k, v) in other.iter() {
         if !map.iter().any(|(mk, _)| *mk == *k) {
             map.push((*k, v.clone()));
@@ -136,10 +136,18 @@ pub fn recurse(expr: &Expr, lookups: &Lookups, idx_val_map: &IdxValMap) -> Resul
             } else {
                 // Use the current index value (eg y=>2014) as an actual value
                 // Mostly (only?) used in domain condition expressions
-                Ok(match idx_get(idx_val_map, *name)? {
-                    SetVal::Str(val) => vec![Term::Str(val)],
-                    SetVal::Int(num) => vec![Term::Num(num as f64)],
-                    SetVal::Tuple(_) => bail!("tuple set not allowed in var subscript"),
+                Ok(match idx_get(idx_val_map, *name) {
+                    Ok(SetVal::Str(val)) => vec![Term::Str(val)],
+                    Ok(SetVal::Int(num)) => vec![Term::Num(num as f64)],
+                    Ok(SetVal::Tuple(_)) => bail!("tuple set not allowed in var subscript"),
+                    // Predefined in AMPL (not GMPL), unless the model declares it
+                    Err(_)
+                        if var_or_param.subscript.is_empty()
+                            && intern_resolve(*name) == "Infinity" =>
+                    {
+                        vec![Term::Num(f64::INFINITY)]
+                    }
+                    Err(err) => return Err(err),
                 })
             }
         }
@@ -174,6 +182,15 @@ pub fn recurse(expr: &Expr, lookups: &Lookups, idx_val_map: &IdxValMap) -> Resul
         Expr::FuncCard(func) => {
             let resolved = resolve_set_expr(&func.expr, idx_val_map, lookups)?;
             Ok(vec![Term::Num(resolved.len() as f64)])
+        }
+        Expr::FuncCall(call) => {
+            let args = (call.args.iter())
+                .map(|arg| {
+                    resolve_terms_to_num(&recurse(arg, lookups, idx_val_map)?)?
+                        .with_context(|| format!("{}() needs numeric arguments", call.func))
+                })
+                .collect::<Result<SmallVec<[f64; 2]>>>()?;
+            Ok(vec![Term::Num(eval_builtin(call.func, &args)?)])
         }
         Expr::Conditional(conditional) => {
             let default;
@@ -358,7 +375,7 @@ pub fn check_logic_condition(
             )
         }
         LogicExpr::Membership { lhs, op, rhs } => {
-            let elem = eval_member(lhs, lookups, idx_val_map)?;
+            let elem = eval_set_element(lhs, lookups, idx_val_map)?;
             let found = set_contains(rhs, &elem, idx_val_map, lookups)?;
             Ok(match op {
                 MemberOp::In => found,
@@ -421,8 +438,13 @@ pub fn compare_terms(lhs: Term, op: &RelOp, rhs: Term) -> Result<bool> {
     })
 }
 
-/// Evaluate the left side of `(a, b) in S` to a set element.
-fn eval_member(lhs: &[Expr], lookups: &Lookups, idx_val_map: &IdxValMap) -> Result<SetVal> {
+/// Evaluate exprs to a set element (a tuple if more than one),
+/// eg the left side of `(a, b) in S` or the integrand of `setof`.
+pub fn eval_set_element(
+    lhs: &[Expr],
+    lookups: &Lookups,
+    idx_val_map: &IdxValMap,
+) -> Result<SetVal> {
     let terminals = lhs
         .iter()
         .map(|expr| {
@@ -625,6 +647,52 @@ fn eval_func_minmax(
             _ => bail!("Func {which} needs simple expression"),
         },
     }
+}
+
+/// Evaluate a built-in function. Arity is checked at parse time.
+/// Follows GLPK: domain errors (eg `log(0)`) are errors rather than NaN/inf.
+fn eval_builtin(func: Builtin, args: &[f64]) -> Result<f64> {
+    let x = args.first().copied().unwrap_or(0.0);
+    // Second argument to round/trunc: number of decimal places
+    let places = |name: &str| -> Result<f64> {
+        let n = args.get(1).copied().unwrap_or(0.0);
+        if n.fract() != 0.0 {
+            bail!("{name}({x}, {n}): non-integer second argument");
+        }
+        Ok(10f64.powf(n))
+    };
+    let val = match func {
+        Builtin::Abs => x.abs(),
+        Builtin::Atan if args.len() == 2 => x.atan2(args[1]),
+        Builtin::Atan => x.atan(),
+        Builtin::Ceil => x.ceil(),
+        Builtin::Cos => x.cos(),
+        Builtin::Exp => x.exp(),
+        Builtin::Floor => x.floor(),
+        Builtin::Gmtime => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs() as f64,
+        Builtin::Log | Builtin::Log10 if x <= 0.0 => bail!("{func}({x}): non-positive argument"),
+        Builtin::Log => x.ln(),
+        Builtin::Log10 => x.log10(),
+        Builtin::Max => args.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        Builtin::Min => args.iter().copied().fold(f64::INFINITY, f64::min),
+        Builtin::Round => {
+            let t = places("round")?;
+            (x * t + 0.5).floor() / t
+        }
+        Builtin::Sin => x.sin(),
+        Builtin::Sqrt if x < 0.0 => bail!("sqrt({x}): negative argument"),
+        Builtin::Sqrt => x.sqrt(),
+        Builtin::Trunc => {
+            let t = places("trunc")?;
+            (x * t).trunc() / t
+        }
+    };
+    if !val.is_finite() && args.iter().all(|a| a.is_finite()) {
+        bail!("{func}({x}): result out of range");
+    }
+    Ok(val)
 }
 
 fn negate_terms(terms: Vec<Term>) -> Result<Vec<Term>> {

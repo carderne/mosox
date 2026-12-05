@@ -5,19 +5,18 @@ use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 use crate::{
     ir::{
-        Domain, SetArith, SetArithEnd, SetAtom, SetInfixOp, Subscript, SubscriptPartVar,
-        SubscriptShift, interner::intern_resolve,
+        Domain, Expr, SetArith, SetAtom, SetInfixOp, Subscript, SubscriptPartVar, SubscriptShift,
+        interner::intern_resolve,
     },
-    matrix::constraint::resolve_param_to_setval,
+    matrix::constraint::{
+        eval_set_element, idx_extend, recurse, resolve_param_to_setval, resolve_terms_to_num,
+    },
 };
 use anyhow::{Context, Result, bail};
 use lasso::Spur;
 
 use crate::{
-    ir::{
-        self, DomainPartVar, Index, SetExpr, SetOf, SetRef, SetVal, SetValTerminal, SetVals,
-        SetValue,
-    },
+    ir::{self, Index, SetExpr, SetOf, SetRef, SetVal, SetValTerminal, SetVals, SetValue},
     matrix::{
         constraint::{IdxValMap, domain_to_indexes, get_index_map},
         lookup::Lookups,
@@ -147,63 +146,22 @@ fn resolve_set_from_domain(
 /// Resolve a GMPL `setof` expression.
 ///
 /// Iterates over the domain, evaluating the integrand for each combination of dummy indices
-/// to produce the result set.
-///
-/// - **Single integrand** (`setof{i in S} i`): produces a set of 1-tuples (scalar values).
-/// - **Tuple integrand** (`setof{i in S} (i, f[i])`): produces a set of m-tuples.
+/// to produce the result set, eg `setof{i in S} i` or `setof{i in S} (i, f[i] + 1)`.
 fn resolve_set_of(set_of: &SetOf, idx_val_map: &IdxValMap, lookups: &Lookups) -> Result<SetVals> {
     let vals = domain_to_indexes(&set_of.domain, lookups, idx_val_map)?
         .into_iter()
         .map(|idx| {
-            let local_map: IdxValMap = set_of
-                .domain
-                .parts
-                .iter()
-                .zip(idx.iter())
-                .map(|(part, val)| {
-                    Ok(match &part.var {
-                        DomainPartVar::None => bail!("Need domain part var in setof expression"),
-                        DomainPartVar::Single(id) => vec![(*id, val.clone())],
-                        DomainPartVar::Tuple(ids) => match val {
-                            SetVal::Tuple(tuple) => ids
-                                .iter()
-                                .zip(tuple.iter())
-                                .map(|(id, val)| (*id, val.into()))
-                                .collect(),
-                            _ => bail!("Cannot have tuple index pointing at non-tuple value"),
-                        },
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .collect();
-
-            Ok(match &set_of.integrand {
-                DomainPartVar::None => bail!("Need domain part var in setof expression"),
-                DomainPartVar::Single(id) => idx_get(&local_map, *id)?,
-                DomainPartVar::Tuple(ids) => {
-                    // Build tuple from integrand vars
-                    let vals: Vec<SetValTerminal> = ids
-                        .iter()
-                        .filter_map(|id| idx_get(&local_map, *id).ok())
-                        .map(|v| match v {
-                            SetVal::Str(s) => SetValTerminal::Str(s),
-                            SetVal::Int(i) => SetValTerminal::Int(i),
-                            _ => unreachable!(),
-                        })
-                        .collect();
-                    SetVal::Tuple(vals.into())
-                }
-            })
+            let mut local_map = get_index_map(&set_of.domain.parts, &idx)?;
+            idx_extend(&mut local_map, idx_val_map);
+            eval_set_element(&set_of.integrand, lookups, &local_map)
         })
         .collect::<Result<Vec<_>>>()?;
     // Distinct dummy combinations can map to the same element
     Ok(dedup(vals).into())
 }
 
-/// Resolve a `DomainPartRange` (e.g. `1..NbYears` or `1..NbSeasons[y]`) to the sequence of
-/// integer `SetVal`s it represents: `[lo, lo+1, ..., hi]` inclusive.
+/// Resolve an arithmetic set `t0..tf [by dt]` (eg `1..NbYears-1`) to the integers
+/// `t0, t0+dt, ...` up to and including `tf`. Set elements must be non-negative integers.
 pub fn resolve_set_arith(
     arith: &SetArith,
     idx_val_map: &IdxValMap,
@@ -211,31 +169,38 @@ pub fn resolve_set_arith(
 ) -> Result<SetVals> {
     let lo = resolve_range_end(&arith.lo, idx_val_map, lookups)?;
     let hi = resolve_range_end(&arith.hi, idx_val_map, lookups)?;
-    Ok((lo..=hi).map(SetVal::Int).collect::<Vec<_>>().into())
+    let by = match &arith.by {
+        Some(by) => eval_range_num(by, idx_val_map, lookups)?,
+        None => 1.0,
+    };
+    if by == 0.0 || by.fract() != 0.0 {
+        bail!("Arithmetic set step must be a non-zero integer, got {by}");
+    }
+    let by = by as i64;
+    let (lo, hi) = (lo as i64, hi as i64);
+    let count = if (by > 0 && hi >= lo) || (by < 0 && hi <= lo) {
+        (hi - lo) / by + 1
+    } else {
+        0
+    };
+    Ok((0..count)
+        .map(|k| SetVal::Int((lo + k * by) as u32))
+        .collect::<Vec<_>>()
+        .into())
 }
 
 /// Resolve a single range endpoint to a concrete `u32`.
-fn resolve_range_end(end: &SetArithEnd, idx_val_map: &IdxValMap, lookups: &Lookups) -> Result<u32> {
-    match end {
-        SetArithEnd::Int(n) => Ok(*n),
-        SetArithEnd::Named {
-            name,
-            subscript,
-            shift,
-        } => {
-            let base = match resolve_param_to_setval(name, subscript, idx_val_map, lookups)? {
-                SetVal::Int(val) => val,
-                _ => bail!("Can only use integer param in set arithmetic expr"),
-            };
-            match shift {
-                Some(shift) => match shift {
-                    SubscriptShift::Plus(offset) => Ok(base + offset),
-                    SubscriptShift::Minus(offset) => Ok(base - offset),
-                },
-                None => Ok(base),
-            }
-        }
+fn resolve_range_end(end: &Expr, idx_val_map: &IdxValMap, lookups: &Lookups) -> Result<u32> {
+    let val = eval_range_num(end, idx_val_map, lookups)?;
+    if val < 0.0 || val.fract() != 0.0 || val > u32::MAX as f64 {
+        bail!("Arithmetic set bound must be a non-negative integer, got {val}");
     }
+    Ok(val as u32)
+}
+
+fn eval_range_num(expr: &Expr, idx_val_map: &IdxValMap, lookups: &Lookups) -> Result<f64> {
+    resolve_terms_to_num(&recurse(expr, lookups, idx_val_map)?)?
+        .context("Arithmetic set bound must be numeric")
 }
 
 // Set operations preserve element order, so output is deterministic
@@ -411,6 +376,14 @@ mod tests {
         }
     }
 
+    /// A bare dummy index reference, eg `p`
+    fn dummy(name: Spur) -> Expr {
+        Expr::VarSubscripted(ir::VarSubscripted {
+            var: name,
+            subscript: Subscript::default(),
+        })
+    }
+
     /// Helper: create a set with no domain and literal values.
     fn simple_set(name: &str, vals: Vec<SetVal>) -> SetCont {
         SetCont {
@@ -452,7 +425,7 @@ mod tests {
                 }],
                 condition: None,
             },
-            integrand: DomainPartVar::Single(p),
+            integrand: vec![dummy(p)],
         };
 
         let result = resolve_set_of(&set_of, &smallvec![], &lookups).unwrap();
@@ -486,7 +459,7 @@ mod tests {
                 }],
                 condition: None,
             },
-            integrand: DomainPartVar::Tuple(vec![p, p]),
+            integrand: vec![dummy(p), dummy(p)],
         };
 
         let result = resolve_set_of(&set_of, &smallvec![], &lookups).unwrap();
