@@ -113,10 +113,7 @@ pub(crate) fn expr_dimen(expr: &SetExpr, sets: &HashMap<Spur, &ir::Set>) -> usiz
                 _ => expr_dimen(&p.expr, sets),
             })
             .sum(),
-        SetExpr::Atom(SetAtom::SetOf(s)) => match &s.integrand {
-            DomainPartVar::Tuple(vars) => vars.len(),
-            _ => 1,
-        },
+        SetExpr::Atom(SetAtom::SetOf(s)) => s.integrand.len(),
         SetExpr::Atom(SetAtom::Literal(vals)) => vals.first().map_or(1, |v| match v {
             ir::SetVal::Tuple(t) => t.len(),
             _ => 1,

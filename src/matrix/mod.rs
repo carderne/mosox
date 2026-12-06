@@ -6,20 +6,22 @@ mod validate;
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use indexmap::IndexMap;
+use indexmap::map::Entry;
 use lasso::Spur;
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use smallvec::SmallVec;
 
 use crate::data::{DataSource, Layered};
+use crate::ir::interner::intern_resolve;
 use crate::ir::model::{ConstraintOrObjective, Model};
 use crate::ir::op::{Bounds, RowType};
 use crate::ir::{Index, ObjSense, VarType};
 use crate::matrix::constraint::{Pair, algebra, domain_to_indexes, get_index_map, recurse};
 use crate::matrix::lookup::Lookups;
 use crate::matrix::set::materialize_sets;
-use crate::matrix::validate::validate;
+use crate::matrix::validate::{fmt_index, validate};
 
 pub type ConId = (Spur, Arc<Index>);
 pub type VarId = (Spur, Arc<Index>);
@@ -90,16 +92,22 @@ fn build_cols_and_rows(
     {
         rows.push(((name, idx.clone()), row_type, rhs));
         for pair in pairs {
-            cols.entry((pair.var, Arc::new(pair.index)))
-                .or_insert_with(|| {
+            let col = match cols.entry((pair.var, Arc::new(pair.index))) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
                     let v = lookups.var_map.get(&pair.var).unwrap();
-                    VarWithCoefficients {
+                    let (var, index) = entry.key();
+                    let bounds = v.bounds(index, lookups).with_context(|| {
+                        format!("in bounds for {}{}", intern_resolve(*var), fmt_index(index))
+                    })?;
+                    entry.insert(VarWithCoefficients {
                         var_type: v.var_type,
-                        bounds: v.bounds,
+                        bounds,
                         coeffs: IndexMap::new(),
-                    }
-                })
-                .coeffs
+                    })
+                }
+            };
+            col.coeffs
                 .entry((name, idx.clone()))
                 // With big sums, the same Var can appear multiple times, so we must accumulate the
                 // coefficients

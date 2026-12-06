@@ -384,39 +384,25 @@ impl SetRef {
     }
 }
 
+/// `setof{domain} expr` or `setof{domain} (expr, ...)`
 #[derive(Clone, Debug)]
 pub struct SetOf {
     pub domain: Domain,
-    pub integrand: DomainPartVar,
+    /// One expr per element dimension
+    pub integrand: Vec<Expr>,
 }
 
 impl SetOf {
     pub fn from_entry(entry: Pair<Rule>) -> Result<Self> {
         let mut domain = None;
-        let mut integrand = DomainPartVar::Single(intern(""));
-
+        let mut integrand = Vec::new();
         for pair in entry.into_inner() {
             match pair.as_rule() {
                 Rule::domain => domain = Some(Domain::from_entry(pair)?),
-                Rule::domain_var => {
-                    let inner = pair.into_inner().next().context("empty domain_var")?;
-                    integrand = match inner.as_rule() {
-                        Rule::domain_var_single => DomainPartVar::Single(intern(inner.as_str())),
-                        Rule::domain_var_tuple => {
-                            let ids: Vec<Spur> = inner
-                                .into_inner()
-                                .filter(|p| p.as_rule() == Rule::id)
-                                .map(|p| intern(p.as_str()))
-                                .collect();
-                            DomainPartVar::Tuple(ids)
-                        }
-                        _ => bail!("unexpected domain_var variant: {:?}", inner.as_rule()),
-                    };
-                }
+                Rule::expr => integrand.push(Expr::from_entry(pair)?),
                 _ => {}
             }
         }
-
         Ok(Self {
             domain: domain.context("missing setof domain")?,
             integrand,
@@ -424,104 +410,21 @@ impl SetOf {
     }
 }
 
-/// Arithmetic range set: `lo..hi`
+/// Arithmetic range set: `lo..hi [by step]`
 #[derive(Clone, Debug)]
 pub struct SetArith {
-    pub lo: SetArithEnd,
-    pub hi: SetArithEnd,
+    pub lo: Expr,
+    pub hi: Expr,
+    pub by: Option<Expr>,
 }
 
 impl SetArith {
     pub fn from_entry(entry: Pair<Rule>) -> Result<Self> {
-        let mut lo: Option<SetArithEnd> = None;
-        let mut hi: Option<SetArithEnd> = None;
-
-        for pair in entry.into_inner() {
-            if pair.as_rule() == Rule::set_arith_end {
-                let end = SetArithEnd::from_entry(pair)?;
-                if lo.is_none() {
-                    lo = Some(end);
-                } else {
-                    hi = Some(end);
-                }
-            }
-        }
-
+        let mut exprs = entry.into_inner().map(Expr::from_entry);
         Ok(Self {
-            lo: lo.context("missing set_arith lower bound")?,
-            hi: hi.context("missing set_arith upper bound")?,
-        })
-    }
-}
-
-/// Endpoint of a set arithmetic range: either a bare integer or a named set with optional subscript and shift
-#[derive(Clone, Debug)]
-pub enum SetArithEnd {
-    Int(u32),
-    Named {
-        name: Spur,
-        subscript: Subscript,
-        shift: Option<SubscriptShift>,
-    },
-}
-
-impl SetArithEnd {
-    pub fn from_entry(entry: Pair<Rule>) -> Result<Self> {
-        let mut int_val: Option<u32> = None;
-        let mut name: Option<Spur> = None;
-        let mut subscript = Subscript::default();
-
-        for pair in entry.into_inner() {
-            match pair.as_rule() {
-                Rule::int => int_val = Some(pair.as_str().parse()?),
-                Rule::id => name = Some(intern(pair.as_str())),
-                Rule::subscript => subscript = Subscript::from_entry(pair)?,
-                Rule::set_arith_fancy => {
-                    return Self::parse_fancy(pair);
-                }
-                _ => {}
-            }
-        }
-
-        if let Some(n) = int_val {
-            Ok(SetArithEnd::Int(n))
-        } else {
-            Ok(SetArithEnd::Named {
-                name: name.context("missing set_arith_end name")?,
-                subscript,
-                shift: None,
-            })
-        }
-    }
-
-    fn parse_fancy(entry: Pair<Rule>) -> Result<Self> {
-        let mut name: Option<Spur> = None;
-        let mut subscript = Subscript::default();
-        let mut is_add = true;
-        let mut offset: Option<u32> = None;
-
-        for pair in entry.into_inner() {
-            match pair.as_rule() {
-                Rule::id => name = Some(intern(pair.as_str())),
-                Rule::subscript => subscript = Subscript::from_entry(pair)?,
-                Rule::add => is_add = true,
-                Rule::sub => is_add = false,
-                Rule::int => offset = Some(pair.as_str().parse()?),
-                _ => {}
-            }
-        }
-
-        let offset = offset.context("missing set_arith_fancy offset")?;
-        let shift = if is_add {
-            SubscriptShift::Plus(offset)
-        } else {
-            SubscriptShift::Minus(offset)
-        };
-
-        Ok(SetArithEnd::Named {
-            name: name.context("missing set_arith_fancy name")?,
-            subscript,
-            shift: Some(shift),
+            lo: exprs.next().context("missing set_arith lower bound")??,
+            hi: exprs.next().context("missing set_arith upper bound")??,
+            by: exprs.next().transpose()?,
         })
     }
 }
@@ -911,25 +814,17 @@ impl ObjSense {
 }
 
 /// Variable bounds
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct VarBounds {
     pub op: RelOp,
-    pub value: f64,
+    pub value: Expr,
 }
 
 impl VarBounds {
     pub fn from_entry(entry: Pair<Rule>) -> Result<Self> {
-        let mut op = RelOp::Ge;
-        let mut value = 0.0;
-
-        for pair in entry.into_inner() {
-            match pair.as_rule() {
-                Rule::rel_op => op = RelOp::from_entry(pair)?,
-                Rule::number => value = pair.as_str().parse().unwrap_or(0.0),
-                _ => {}
-            }
-        }
-
+        let mut pairs = entry.into_inner();
+        let op = RelOp::from_entry(pairs.next().context("missing var bound op")?)?;
+        let value = Expr::from_entry(pairs.next().context("missing var bound value")?)?;
         Ok(Self { op, value })
     }
 }
@@ -1077,6 +972,7 @@ pub enum Expr {
     FuncMin(Box<FuncMin>),
     FuncMax(Box<FuncMax>),
     FuncCard(Box<FuncCard>),
+    FuncCall(Box<FuncCall>),
     Conditional(Box<Conditional>),
     UnaryNeg(Box<Expr>),
     BinOp {
@@ -1102,6 +998,7 @@ pub fn parse_expr(pairs: Pairs<Rule>) -> Result<Expr> {
             Rule::func_min => Ok(Expr::FuncMin(Box::new(FuncMin::from_entry(primary)?))),
             Rule::func_max => Ok(Expr::FuncMax(Box::new(FuncMax::from_entry(primary)?))),
             Rule::func_card => Ok(Expr::FuncCard(Box::new(FuncCard::from_entry(primary)?))),
+            Rule::func_call => Ok(Expr::FuncCall(Box::new(FuncCall::from_entry(primary)?))),
             Rule::conditional => Ok(Expr::Conditional(Box::new(Conditional::from_entry(
                 primary,
             )?))),
@@ -1569,7 +1466,7 @@ impl MathOp {
             "-" => MathOp::Sub,
             "*" => MathOp::Mul,
             "/" => MathOp::Div,
-            "^" => MathOp::Pow,
+            "^" | "**" => MathOp::Pow,
             _ => MathOp::Add,
         })
     }
@@ -1961,5 +1858,85 @@ impl FuncCard {
         Ok(Self {
             expr: SetExpr::from_entry(inner)?,
         })
+    }
+}
+
+/// Built-in numeric function
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Builtin {
+    Abs,
+    Atan,
+    Ceil,
+    Cos,
+    Exp,
+    Floor,
+    Gmtime,
+    Log,
+    Log10,
+    Max,
+    Min,
+    Round,
+    Sin,
+    Sqrt,
+    Trunc,
+}
+
+impl Builtin {
+    fn from_name(name: &str) -> Result<Self> {
+        Ok(match name {
+            "abs" => Self::Abs,
+            "atan" => Self::Atan,
+            "ceil" => Self::Ceil,
+            "cos" => Self::Cos,
+            "exp" => Self::Exp,
+            "floor" => Self::Floor,
+            "gmtime" => Self::Gmtime,
+            "log" => Self::Log,
+            "log10" => Self::Log10,
+            "max" => Self::Max,
+            "min" => Self::Min,
+            "round" => Self::Round,
+            "sin" => Self::Sin,
+            "sqrt" => Self::Sqrt,
+            "trunc" => Self::Trunc,
+            _ => bail!("unknown function {name}"),
+        })
+    }
+
+    /// Allowed number of arguments (inclusive)
+    fn arity(self) -> (usize, usize) {
+        match self {
+            Self::Gmtime => (0, 0),
+            Self::Atan | Self::Round | Self::Trunc => (1, 2),
+            Self::Max | Self::Min => (1, usize::MAX),
+            _ => (1, 1),
+        }
+    }
+}
+
+impl fmt::Display for Builtin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", format!("{self:?}").to_lowercase())
+    }
+}
+
+/// Call to a built-in numeric function, eg `exp(x)` or `min(a, b, c)`
+#[derive(Clone, Debug)]
+pub struct FuncCall {
+    pub func: Builtin,
+    pub args: Vec<Expr>,
+}
+
+impl FuncCall {
+    pub fn from_entry(entry: Pair<Rule>) -> Result<Self> {
+        let mut inner = entry.into_inner();
+        let name = inner.next().context("missing func_call name")?.as_str();
+        let func = Builtin::from_name(name)?;
+        let args = inner.map(Expr::from_entry).collect::<Result<Vec<_>>>()?;
+        let (lo, hi) = func.arity();
+        if args.len() < lo || args.len() > hi {
+            bail!("{name}() given {} argument(s)", args.len());
+        }
+        Ok(Self { func, args })
     }
 }
