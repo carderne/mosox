@@ -121,6 +121,31 @@ results.summary          # a row per scenario: status, objective, timings
 results["NewCapacity"]   # all scenarios, with scenario, carbon and discount columns
 ```
 
+### For otoole users
+mosox can stand in for `otoole convert ... datafile` + `glpsol` + `otoole results`, reading and writing
+[otoole](https://github.com/OSeMOSYS/otoole)'s CSV layout. Nothing extra to install: mosox doesn't depend on otoole,
+and reads `config.yaml` with the PyYAML that otoole brings (anywhere a config is asked for, the loaded `dict` also works).
+```python
+import otoole, mosox
+
+model = mosox.Model.from_file("OSeMOSYS.txt")
+data = mosox.Data.from_otoole(*otoole.read("config.yaml", "csv", "data/"))
+solution = model.solve(data, keep=model.otoole_results("config.yaml"))
+
+solution.write_otoole("results/", "config.yaml")  # as `otoole results glpk csv ...` writes
+solution.to_otoole("config.yaml")                 # the same as DataFrames, as from `otoole.read_results`
+open("data.txt", "w").write(model.to_dat(data))  # the (patched) data, for glpsol, otoole or MUIO
+```
+`keep=model.otoole_results(...)` works with `model.run` too.
+Results have otoole's columns: the config's indices (a repeated set gets a `_` prefix, eg `REGION,_REGION` for `Trade`),
+then `VALUE`, with no `MARGINAL`, and `-0.0` written as `0.0`. Only results that are variables in the model are written
+(otoole would calculate the rest from them), and variables with no columns (eg storage, in a model without any) are
+left out, as they are with glpsol.
+
+Compared with glpsol on [simplicity](https://github.com/OSeMOSYS/simplicity), the files, rows and row order match,
+and the objective, costs and emissions agree to rounding. Quantities like `NewCapacity` or `RateOfActivity` can differ:
+the LP has many optimal solutions, and HiGHS and GLPK can stop at different ones of equal cost.
+
 
 ## Development
 Please install [cargo-make](https://github.com/sagiegurari/cargo-make):
@@ -157,6 +182,11 @@ cargo make testlarge
 Requires [uv](https://docs.astral.sh/uv/). `uv run` builds the extension (unoptimised) as needed.
 ```bash
 cargo make py  # ruff format, ruff check, ty check, pytest
+```
+To run the round trip against `glpsol` + `otoole results glpk`
+on a checkout of [simplicity](https://github.com/OSeMOSYS/simplicity) (with `glpsol` on the path):
+```bash
+MOSOX_SIMPLICITY=path/to/simplicity uv run --with otoole pytest
 ```
 
 ## Benchmarks

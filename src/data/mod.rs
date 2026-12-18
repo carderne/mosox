@@ -1,4 +1,5 @@
 mod dat;
+mod export;
 mod table;
 
 use std::collections::HashMap;
@@ -7,6 +8,7 @@ use anyhow::Result;
 use lasso::Spur;
 
 pub use dat::DatSource;
+pub use export::to_dat;
 pub use table::TableSource;
 
 use crate::ir::{self, DomainPartVar, Index, ParamVal, SetAtom, SetExpr, SetVals};

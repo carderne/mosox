@@ -4,7 +4,7 @@ from os import PathLike
 from time import perf_counter
 from typing import Literal, Self
 
-from mosox import _mosox
+from mosox import _mosox, _otoole
 from mosox._data import Data, Value, _layers
 from mosox._run import Run, Scenario
 from mosox._solution import Solution, Stats
@@ -77,6 +77,16 @@ class Model:
 
     def to_mps(self, data: Data | Mapping[str, Value] | None = None, *, prune: bool = True, check: bool = True) -> str:
         return self.compile(data, prune=prune, check=check).to_mps()
+
+    def to_dat(self, data: Data | Mapping[str, Value] | None = None) -> str:
+        """The data given to the model (over its own `data;` section) as a GMPL `.dat` file, for glpsol,
+        `otoole convert datafile ...` or MUIO. Written as otoole writes them: sets and params in
+        declaration order, params in tabbing form with their defaults, leaving out values equal to them."""
+        return self._model.to_dat(_layers(data))
+
+    def otoole_results(self, config: _otoole.Config) -> list[str]:
+        """The results in an otoole config that are variables here, eg for `keep`"""
+        return [name for name in _otoole.results(_otoole.load(config)) if name in self.variables]
 
     def solve(
         self,

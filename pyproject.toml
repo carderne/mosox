@@ -17,6 +17,7 @@ dependencies = [
   "pyarrow>=16",
 ]
 
+
 [project.urls]
 homepage = "https://github.com/carderne/mosox"
 repository = "https://github.com/carderne/mosox"
@@ -26,6 +27,7 @@ dev = [
   "maturin>=1.9,<2",
   "pandas-stubs",
   "pytest",
+  "pyyaml",
   "ruff",
   "ty",
 ]
