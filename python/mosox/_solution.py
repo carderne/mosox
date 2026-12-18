@@ -11,6 +11,8 @@ import pyarrow as pa
 import pyarrow.csv
 import pyarrow.parquet
 
+from mosox import _otoole
+
 Format = Literal["parquet", "csv"]
 
 _META = "meta.json"
@@ -69,6 +71,41 @@ class Solution:
     def write(self, path: str | PathLike[str], *, file_format: Format = "parquet") -> None:
         """Write to a directory: a file per table (as otoole lays out results), and `meta.json`"""
         _write(Path(path), self, file_format, {})
+
+    def to_otoole(self, config: _otoole.Config) -> dict[str, pd.DataFrame]:
+        """Variables in otoole's results layout, as from `otoole.read_results`: each result in the
+        otoole config that is a variable here, indexed by the config's indices (a repeated set
+        prefixed with `_`, eg `REGION, _REGION`), with a `VALUE` column, and -0.0 as 0.0.
+
+        `config` is the path to otoole's `config.yaml` (which needs PyYAML, installed with otoole), or the loaded dict.
+        Results otoole would calculate from other variables, if not variables here, are left out."""
+        config = _otoole.load(config)
+        out = {}
+        for name, details in sorted(_otoole.results(config).items()):
+            if name not in self.variables:
+                continue
+            df = self.variables[name]
+            indices = list(details.get("indices", []))
+            if len(df.columns) - 2 != len(indices):
+                raise ValueError(f"{name} has {len(df.columns) - 2} index columns, but {len(indices)} in the config")
+            columns = _otoole.columns(indices)
+            frame = pd.DataFrame(
+                {
+                    col: df.iloc[:, i].astype(_otoole.dtype(config, s))
+                    for i, (col, s) in enumerate(zip(columns, indices))
+                }
+            )
+            frame["VALUE"] = df["VALUE"].to_numpy() + 0.0
+            out[name] = frame.set_index(columns) if columns else frame
+        return out
+
+    def write_otoole(self, path: str | PathLike[str], config: _otoole.Config) -> None:
+        """Write `to_otoole` to a directory of CSV files, as `otoole results ... csv` does"""
+        path = Path(path)
+        path.mkdir(parents=True, exist_ok=True)
+        for name, df in self.to_otoole(config).items():
+            with open(path / f"{name}.csv", "w", newline="") as f:
+                df.to_csv(f, index=isinstance(df.index, pd.MultiIndex) or df.index.name is not None)
 
     @classmethod
     def read(cls, path: str | PathLike[str]) -> Self:

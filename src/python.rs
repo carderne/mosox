@@ -9,7 +9,7 @@ use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3_arrow::PyTable;
 
-use crate::data::{Layered, expr_dimen, set_dimen};
+use crate::data::{Layered, expr_dimen, set_dimen, to_dat};
 use crate::highs::{SolutionRow, highs_solve, status_name};
 use crate::ir::interner::intern_resolve;
 use crate::ir::op::RowType;
@@ -126,6 +126,12 @@ impl PyModel {
             name: self.name.clone(),
             columns: self.columns.clone(),
         })
+    }
+
+    /// The data the layers give the model, as `.dat` text
+    fn to_dat(&self, py: Python, layers: Vec<Layer>) -> PyResult<String> {
+        let source = layered(layers);
+        py.detach(|| to_dat(&self.model, source)).map_err(to_py_err)
     }
 
     fn declarations(&self) -> Vec<Declaration> {
